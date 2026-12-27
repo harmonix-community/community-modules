@@ -55,7 +55,7 @@ let
       { echo "ERROR: boot.json not found at ${cfg.bootSpec}"; exit 1; }
 
     KERNEL=$(${pkgs.jq}/bin/jq -r '."org.nixos.bootspec.v1".kernel' "${cfg.bootSpec}")
-    INITRD=$(${pkgs.jq}/bin/jq -r '."org.nixos.bootspec.v1".initrd' "${cfg.bootSpec}")
+    INITRD=$(${pkgs.jq}/bin/jq -r '."org.nixos.bootspec.v1".initrd // empty' "${cfg.bootSpec}")
     INIT=$(${pkgs.jq}/bin/jq -r '."org.nixos.bootspec.v1".init' "${cfg.bootSpec}")
     PARAMS=$(${pkgs.jq}/bin/jq -r '."org.nixos.bootspec.v1".kernelParams | join(" ")' "${cfg.bootSpec}")
     LABEL=$(${pkgs.jq}/bin/jq -r '."org.nixos.bootspec.v1".label // empty' "${cfg.bootSpec}")
@@ -71,9 +71,11 @@ let
 
     mkdir -p ${cfg.bootDir}
 
-    echo "==> Installing kernel and initrd (timestamp: $TIMESTAMP)"
+    echo "==> Installing kernel''${INITRD:+ and initrd} (timestamp: $TIMESTAMP)"
     install -m 0644 "$KERNEL" "$KERNEL_PATH"
-    install -m 0644 "$INITRD" "$INITRD_PATH"
+    if [ -n "$INITRD" ]; then
+      install -m 0644 "$INITRD" "$INITRD_PATH"
+    fi
 
     # ── Secure Boot ───────────────────────────────────────────────────────────
 
@@ -90,11 +92,15 @@ let
     echo "==> Creating new primary entry: $DESCRIPTION (timestamp $TIMESTAMP)"
     ESP_REL_DIR_WIN=$(printf '%s' "${ESP_REL_DIR}" | ${lib.getExe' config.programs.coreutils.package "tr"} '/' '\\')
     ESP_KERNEL_PATH="\\''${ESP_REL_DIR_WIN}\\kernel-$TIMESTAMP.efi"
-    ESP_INITRD_PATH="\\''${ESP_REL_DIR_WIN}\\initrd-$TIMESTAMP"
+    CMDLINE="init=$INIT $PARAMS"
+    if [ -n "$INITRD" ]; then
+      ESP_INITRD_PATH="\\''${ESP_REL_DIR_WIN}\\initrd-$TIMESTAMP"
+      CMDLINE="initrd=$ESP_INITRD_PATH $CMDLINE"
+    fi
     NEW_ID=$("$EFISTUBMGR" create "${cfg.efiMountPoint}" \
       "$ESP_KERNEL_PATH" \
       "$DESCRIPTION" \
-      "initrd=$ESP_INITRD_PATH init=$INIT $PARAMS" \
+      "$CMDLINE" \
       --timestamp "$TIMESTAMP")
 
     echo "==> Created Boot$NEW_ID"
@@ -155,13 +161,16 @@ let
 
     for ts in $ORPHAN_TIMESTAMPS; do
       prune_id=$(prune_id_for_ts "$ts")
+      files=
+      [ -e "${cfg.bootDir}/kernel-$ts.efi" ] && files="kernel-$ts.efi"
+      [ -e "${cfg.bootDir}/initrd-$ts" ] && files="$files''${files:+ + }initrd-$ts"
       if [ -n "$prune_id" ]; then
-        echo "==> Removing orphaned ESP files kernel-$ts.efi + initrd-$ts" \
+        echo "==> Removing orphaned ESP files $files" \
         "(timestamp $ts, removed matching Boot$prune_id NVRAM entry)"
-    else
-      echo "==> Removing orphaned ESP files kernel-$ts.efi + initrd-$ts" \
-      "(timestamp $ts, no matching NVRAM entry)"
-    fi
+      else
+        echo "==> Removing orphaned ESP files $files" \
+        "(timestamp $ts, no matching NVRAM entry)"
+      fi
 
       rm -f "${cfg.bootDir}/kernel-$ts.efi" "${cfg.bootDir}/initrd-$ts"
     done
@@ -212,7 +221,7 @@ in
       type = lib.types.str;
       default = "${cfg.efiMountPoint}/EFI/finix";
       description = ''
-        Where to save the kerenl stubs and initrd
+        Where to save the kernel stubs and initrd
       '';
     };
     bootEntry = lib.mkOption {
