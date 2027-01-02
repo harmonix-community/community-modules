@@ -5,12 +5,14 @@
   ...
 }:
 let
-  cfg = config.dinit;
+  cfg = config.dinit-services;
 
   format = pkgs.formats.keyValue { };
 in
 {
-  options.dinit = {
+  # Not `dinit`: harmonix renamed its dinit options from `dinit.*` to `init.dinit.*` and keeps
+  # `dinit` as an alias for them, so options declared there would collide.
+  options.dinit-services = {
     user.services = lib.mkOption {
       type = lib.types.attrsOf (
         lib.types.submodule (
