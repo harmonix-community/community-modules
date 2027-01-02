@@ -16,23 +16,28 @@ in
     brightnessctl
     chronyd
     earlyoom
+    elogind
     fcron
     fwupd
     getty
     greetd
     iwd
     limine
+    mdevd
     nano
     networkmanager
     nftables
     nix-daemon
     pipewire
+    plymouth
     polkit
     power-profiles-daemon
     regreet
     rtkit
+    seatd
     sudo
     sysklogd
+    udev
     udisks2
     upower
     wireplumber
