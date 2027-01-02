@@ -30,7 +30,7 @@ in
 
     assertions = [
       {
-        assertion = config.services.elogind.enable && config.services.polkit.enable;
+        assertion = (config.services.elogind.enable or false) && (config.services.polkit.enable or false);
         message = "`services.elogind.enable` and `services.polkit.enable must both be set to true for soteria to function.";
       }
     ];
