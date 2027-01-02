@@ -1,9 +1,9 @@
-# Runs NixOS service modules on finix.
+# Runs NixOS service modules on harmonix.
 #
 # The NixOS configuration is evaluated on its own, as a real NixOS system, rather than imported
-# here: finix declares some of the same options (`systemd.*`, `users.*`) with other types, and
-# NixOS modules read options finix does not have. What that evaluation adds over a NixOS with
-# nothing configured is translated into finix options. See README.md for what translates.
+# here: harmonix declares some of the same options (`systemd.*`, `users.*`) with other types, and
+# NixOS modules read options harmonix does not have. What that evaluation adds over a NixOS with
+# nothing configured is translated into harmonix options. See README.md for what translates.
 {
   config,
   options,
@@ -32,13 +32,13 @@ let
 
   nixosEval = evalNixos [ cfg.config ];
   nixos = nixosEval.config;
-  # Polkit is ginix's to run. When the configuration enables it, so does the baseline, and
+  # Polkit is harmonix's to run. When the configuration enables it, so does the baseline, and
   # NixOS's polkit daemon, rules, PAM service and user drop out of what is translated.
   wantsPolkit = nixos.security.polkit.enable;
   baseline = (evalNixos (lib.optional wantsPolkit { security.polkit.enable = true; })).config;
-  ginixPolkit = (config.services.polkit or { }).enable or false;
+  harmonixPolkit = (config.services.polkit or { }).enable or false;
 
-  # services the configuration enables that ginix has a module of its own for
+  # services the configuration enables that harmonix has a module of its own for
   nativelyAvailable = lib.filter (
     name:
     let
@@ -59,7 +59,7 @@ let
   addedPorts =
     ports: base: lib.genAttrs portKinds (kind: lib.subtractLists (base.${kind} or [ ]) ports.${kind});
 
-  # finix's firewall has no per-interface ports, so these stay closed
+  # harmonix's firewall has no per-interface ports, so these stay closed
   interfacePorts = lib.filterAttrs (_: ports: lib.any (p: p != [ ]) (lib.attrValues ports)) (
     lib.mapAttrs (
       name: ports: addedPorts ports (baseline.networking.firewall.interfaces.${name} or { })
@@ -368,6 +368,9 @@ let
 
   dinitBackend = (config.providers.services.backend or null) == "dinit";
 
+  # harmonix moved dinit's options to `init.dinit`, keeping `dinit` as an alias
+  dinitPackage = config.init.dinit.package or config.dinit.package;
+
   # `$MAINPID` is systemd's. Here it comes from a pid file, or from dinit, which reports a
   # system unit's process ID in `dinitctl status`. `null` if neither has it.
   mainPidOf =
@@ -376,9 +379,9 @@ let
       pidFile = get service "PIDFile" null;
     in
     if pidFile != null then
-      "$(cat ${pidFile})"
+      "$(${lib.getExe' pkgs.coreutils "cat"} ${pidFile})"
     else if dinitBackend && graftUserOf service == null then
-      "$(${lib.getExe' config.dinit.package "dinitctl"} status ${name} | ${lib.getExe pkgs.gnused} -n 's/^ *Process ID: //p')"
+      "$(${lib.getExe' dinitPackage "dinitctl"} status ${name} | ${lib.getExe pkgs.gnused} -n 's/^ *Process ID: //p')"
     else
       null;
 
@@ -409,9 +412,13 @@ let
 
   # ---- restart and stop, where providers.services has them ----
 
-  # A providers.services feature newer ginix has. Missing is the same as unsupported, so this
-  # evaluates against a ginix without them too.
-  supports = feature: config.providers.services.supportedFeatures.${feature} or false;
+  # A providers.services feature newer harmonix has. Missing is the same as unsupported, so this
+  # evaluates against a harmonix without them too. Without a backend there are no features, and
+  # harmonix leaves them undefined, so they are not read.
+  supports =
+    feature:
+    (config.providers.services.backend or "none") != "none"
+    && config.providers.services.supportedFeatures.${feature} or false;
 
   # Restart= in the contract's terms. on-abnormal, on-abort and on-watchdog are failures of
   # kinds the contract does not tell apart. `null` for on-success, which it cannot express.
@@ -447,6 +454,116 @@ let
 
   stopCommandOf = name: service: pidScriptOf name service "ExecStop";
 
+  # ---- cgroups, where providers.services has them ----
+
+  # The cgroup v2 file each resource setting writes, and how systemd writes its value. `null`
+  # for a value a file cannot take, such as a percentage of memory.
+  cgroupKinds =
+    let
+      count = v: if builtins.match " *[0-9]+ *" v == null then null else lib.toIntBase10 v;
+      limit = parse: v: if v == "infinity" then "max" else parse v;
+      memory = file: {
+        inherit file;
+        parse = limit bytes;
+      };
+      # The quota per 100 ms, cpu.max's default period. finit writes cgroup settings into one
+      # config line, which a value with a space breaks, so the period is not written.
+      quota =
+        v:
+        let
+          m = builtins.match " *([0-9]+)% *" v;
+        in
+        if m == null then null else lib.toIntBase10 (lib.head m) * 1000;
+    in
+    {
+      MemoryMax = memory "memory.max";
+      MemoryHigh = memory "memory.high";
+      MemoryLow = memory "memory.low";
+      MemoryMin = memory "memory.min";
+      MemorySwapMax = memory "memory.swap.max";
+      TasksMax = {
+        file = "pids.max";
+        parse = limit count;
+      };
+      CPUWeight = {
+        file = "cpu.weight";
+        parse = count;
+      };
+      CPUQuota = {
+        file = "cpu.max";
+        parse = quota;
+      };
+      IOWeight = {
+        file = "io.weight";
+        parse = count;
+      };
+    };
+
+  cgroupValueOf = key: value: cgroupKinds.${key}.parse (toString value);
+
+  cgroupSettingsOf =
+    service:
+    lib.filterAttrs (_: v: v != null) (
+      lib.mapAttrs' (key: value: lib.nameValuePair cgroupKinds.${key}.file (cgroupValueOf key value)) (
+        lib.intersectAttrs cgroupKinds service.serviceConfig
+      )
+    );
+
+  # KillMode=process and none leave a service's other processes running when it stops. A unit
+  # in a cgroup of its own has them killed, so such a unit gets none.
+  keepsProcesses =
+    service:
+    lib.elem (get service "KillMode" "control-group") [
+      "process"
+      "none"
+    ];
+
+  # Delegate= is a boolean, or the controllers to delegate, which here delegates them all
+  delegates =
+    service:
+    let
+      d = get service "Delegate" false;
+    in
+    if lib.isBool d then
+      d
+    else if lib.isList d then
+      d != [ ]
+    else
+      !(lib.elem (toString d) [
+        ""
+        "no"
+        "false"
+        "off"
+        "0"
+      ]);
+
+  cgroupOf =
+    service:
+    if keepsProcesses service then
+      { enable = false; }
+    else
+      lib.optionalAttrs (cgroupSettingsOf service != { }) { settings = cgroupSettingsOf service; }
+      // lib.optionalAttrs (delegates service) { delegate = true; };
+
+  # a unit's cgroup, where providers.services runs units in cgroups of their own
+  cgroupAttrsOf = service: lib.optionalAttrs (supports "cgroups") { cgroup = cgroupOf service; };
+
+  # A command that blocks until busName has an owner on the system bus: harmonix's own, or this
+  # one where providers.services.lib has none
+  waitForBus =
+    busName:
+    let
+      own = pkgs.writeShellScript "${busName}-on-bus" ''
+        until ${pkgs.dbus}/bin/dbus-send --system --print-reply=literal \
+          --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+          org.freedesktop.DBus.NameHasOwner string:${lib.escapeShellArg busName} 2>/dev/null \
+          | ${pkgs.gnugrep}/bin/grep -q true; do
+          ${pkgs.coreutils}/bin/sleep 0.1
+        done
+      '';
+    in
+    (config.providers.services.lib.waitFor.bus or (_: own)) busName;
+
   readinessOf =
     service:
     {
@@ -467,16 +584,7 @@ let
           "fork"
         else
           [
-            {
-              waitFor.check.command = pkgs.writeShellScript "${busName}-on-bus" ''
-                until ${pkgs.dbus}/bin/dbus-send --system --print-reply=literal \
-                  --dest=org.freedesktop.DBus /org/freedesktop/DBus \
-                  org.freedesktop.DBus.NameHasOwner string:${lib.escapeShellArg busName} 2>/dev/null \
-                  | ${pkgs.gnugrep}/bin/grep -q true; do
-                  ${pkgs.coreutils}/bin/sleep 0.1
-                done
-              '';
-            }
+            { waitFor.check.command = waitForBus busName; }
             "fork"
           ];
       forking =
@@ -580,7 +688,7 @@ let
 
   # ---- PAM ----
 
-  # PAM services are ginix's to define; NixOS's files are not carried over
+  # PAM services are harmonix's to define; NixOS's files are not carried over
   pamWanted = lib.attrNames (
     lib.filterAttrs (
       name: service:
@@ -647,7 +755,7 @@ let
     in
     map (lib.removeSuffix ".service") (lib.filter (lib.hasSuffix ".service") names);
 
-  # systemd separates pulling a unit in from ordering against it; finix's `requires` is both.
+  # systemd separates pulling a unit in from ordering against it; harmonix's `requires` is both.
   # `after` gives the order, and the pulling decides only which services are translated.
   pulls = service: servicesOf (service.requires ++ service.wants ++ service.bindsTo);
   orderedAfter = service: servicesOf service.after;
@@ -740,7 +848,8 @@ let
         ++ lib.optional (directories != [ ]) "tmpfiles-setup";
 
       type = lifecycleOf name service;
-    };
+    }
+    // cgroupAttrsOf service;
 
   # ---- systemd.user.services ----
 
@@ -802,7 +911,8 @@ let
         lib.unique (lib.remove name (userServicesIn service.after))
       );
       type = lifecycleOf name service;
-    };
+    }
+    // cgroupAttrsOf service;
 
   # Warnings name a user service once, as translated for the first user. Only specifiers and
   # directories differ between users, and neither changes what is unsupported.
@@ -915,6 +1025,23 @@ let
       ) (lib.attrNames service.serviceConfig);
     in
     map (key: "ignores ${setting key}, which ulimit cannot express") limits
+    ++ lib.optionals (supports "cgroups" && !(keepsProcesses service)) (
+      map (key: "ignores ${setting key}, which a cgroup file cannot take") (
+        lib.attrNames (
+          lib.filterAttrs (key: value: cgroupValueOf key value == null) (
+            lib.intersectAttrs cgroupKinds service.serviceConfig
+          )
+        )
+      )
+    )
+    ++
+      lib.optional
+        (
+          supports "cgroups"
+          && keepsProcesses service
+          && (cgroupSettingsOf service != { } || delegates service)
+        )
+        "keeps its other processes when stopped (${setting "KillMode"}), so it gets no cgroup of its own and its resource settings are dropped"
     ++ lib.optional (
       typeOf service != "oneshot"
       && supports "restart"
@@ -945,10 +1072,19 @@ let
         ++ lib.optional (supports "stopSignal") "KillSignal"
         ++ lib.optional (supports "stopCommand") "ExecStop"
       );
+      # resource control, where units run in cgroups of their own
+      cgroupKeys = lib.optionals (supports "cgroups") (
+        lib.attrNames cgroupKinds
+        ++ [
+          "Delegate"
+          "KillMode"
+        ]
+      );
       handled =
         key:
         lib.elem key handledKeys
         || lib.elem key featureKeys
+        || lib.elem key cgroupKeys
         || hasPrefixIn quietPrefixes key
         || hasPrefixIn sandboxingPrefixes key
         || lib.hasPrefix "Limit" key;
@@ -1006,10 +1142,10 @@ let
       ) (translated // scheduled)
     )
     ++ lib.optional (skipped != [ ]) ''
-      nixosGraft: not started at boot by anything finix can translate (socket-, D-Bus- or path-activated, or wanted only by sleep, shutdown or rescue targets), so left out: ${lib.concatStringsSep ", " skipped}
+      nixosGraft: not started at boot by anything harmonix can translate (socket-, D-Bus- or path-activated, or wanted only by sleep, shutdown or rescue targets), so left out: ${lib.concatStringsSep ", " skipped}
     ''
     ++ lib.optional (untranslatedRules != [ ]) ''
-      nixosGraft: tmpfiles rules of a type finix has no equivalent for are left out: ${lib.concatStringsSep "; " untranslatedRules}
+      nixosGraft: tmpfiles rules of a type harmonix has no equivalent for are left out: ${lib.concatStringsSep "; " untranslatedRules}
     ''
     ++ lib.mapAttrsToList (name: _: ''
       nixosGraft: ${name} runs on a timer providers.scheduler has no interval for (OnCalendar `${toString (calendarOf name)}`); left out
@@ -1019,11 +1155,11 @@ let
     ''
     ++ lib.mapAttrsToList (
       name: ports:
-      "nixosGraft: ports for interface ${name} stay closed (${showPorts ports}): ginix's firewall opens ports on every interface or none"
+      "nixosGraft: ports for interface ${name} stay closed (${showPorts ports}): harmonix's firewall opens ports on every interface or none"
     ) interfacePorts
     ++ map (
       name:
-      "nixosGraft: services.${name} is enabled here, but ginix has a services.${name} module of its own. Enabled in both places, their units conflict; enable it in one place only."
+      "nixosGraft: services.${name} is enabled here, but harmonix has a services.${name} module of its own. Enabled in both places, their units conflict; enable it in one place only."
     ) nativelyAvailable
     ++ lib.optional (unitFileOnly != [ ]) ''
       nixosGraft: defined by a unit file a package ships, which is not read, so left out: ${lib.concatStringsSep ", " unitFileOnly}. Write their providers.services.units yourself.
@@ -1046,10 +1182,10 @@ let
       nixosGraft: user timer and socket units are not translated: ${lib.concatStringsSep ", " userOtherUnits}
     ''
     ++ lib.optional (pamWanted != [ ]) ''
-      nixosGraft: PAM is managed by ginix, so these NixOS PAM services are left out: ${lib.concatStringsSep ", " pamWanted}. Define what you need in security.pam.services.
+      nixosGraft: PAM is managed by harmonix, so these NixOS PAM services are left out: ${lib.concatStringsSep ", " pamWanted}. Define what you need in security.pam.services.
     ''
-    ++ lib.optional (wantsPolkit && !ginixPolkit) ''
-      nixosGraft: the NixOS configuration enables polkit, which runs from ginix's own module. Enable services.polkit.
+    ++ lib.optional (wantsPolkit && !harmonixPolkit) ''
+      nixosGraft: the NixOS configuration enables polkit, which runs from harmonix's own module. Enable services.polkit.
     ''
     ++ lib.optional (nixos.security.polkit.extraConfig != baseline.security.polkit.extraConfig) ''
       nixosGraft: polkit rules from security.polkit.extraConfig are left out. Add them to services.polkit.extraConfig.
@@ -1221,7 +1357,7 @@ in
         it adds to NixOS's defaults is translated: systemd services (user services for
         {option}`nixosGraft.users`), users and groups, `/etc`
         entries, tmpfiles rules, packages, D-Bus packages, wrappers and firewall ports. PAM and
-        polkit are left to ginix. Everything else, such as kernel modules, is ignored.
+        polkit are left to harmonix. Everything else, such as kernel modules, is ignored.
         Sandboxing is dropped.
       '';
     };
