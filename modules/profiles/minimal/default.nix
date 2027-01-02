@@ -15,6 +15,12 @@ in
     getty
     nix-daemon
     sysklogd
+
+    # the device managers `deviceManager` chooses from
+    gardendevd
+    keventd
+    mdevd
+    udev
   ];
 
   options.profiles.minimal = {
@@ -66,7 +72,7 @@ in
         "nix-command"
         "flakes"
       ];
-      trusted-users = lib.mkIf config.programs.sudo.enable [
+      trusted-users = lib.mkIf (config.programs.sudo.enable or false) [
         "root"
         "@wheel"
       ];
